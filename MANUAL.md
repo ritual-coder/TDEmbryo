@@ -69,8 +69,9 @@ see what your vocabulary is capable of.
 **Mutate** keeps the current network and nudges it. Small change, family resemblance.
 Press it repeatedly and you drift.
 
-**Variants** grows nine at once into a grid so you can compare them side by side,
-then **Pick** + **Pickvariant** keeps the one you like.
+**Variants** grows a whole batch at once into a grid so you can compare them side by
+side — `Variantcount` sets how many, from 1 to 25, nine by default — then **Pick** +
+**Pickvariant** keeps the one you like.
 
 **Savedna** writes the current creature to a file so you can bring it back later.
 
@@ -363,8 +364,9 @@ above each thumbnail.
 
 ### Variantcount · int · default 9 · 1–25
 
-How many variants the grid shows. Nine is a 3×3 grid. A build costs about a second
-per variant.
+How many variants the grid shows, from 1 to 25. The grid is laid out as squarely as
+the count allows: nine gives 3×3, six gives 3×2, four gives 2×2. A build costs about a
+second per variant, so the count is also how long you wait.
 
 ### Variantrate · float · default 0.35 · 0–1
 
@@ -382,13 +384,13 @@ genome becomes the current one and is expressed immediately, so `embryoOut` show
 full size.
 
 **The loop:** pulse Variants → read the number on the cell you like → set Pick →
-pulse Pickvariant → pulse Variants again. With `Variantrate` above zero the new nine
+pulse Pickvariant → pulse Variants again. With `Variantrate` above zero the new batch
 are children of what you just picked, so the grid walks toward what you keep choosing.
 
 > The thumbnails are **still frames**. If you need to know whether a variant *moves*,
 > pick it and watch `embryoOut`. (An animated grid was built and removed: capturing
-> motion means letting each variant run while it is sampled, which made a nine-cell
-> build take 45 seconds instead of 10.)
+> motion means letting each variant run while it is sampled, which at nine cells made
+> a build take 45 seconds instead of 10.)
 
 ### Clearnet · pulse
 
@@ -464,7 +466,7 @@ second pulse, because the package's `__init__` is reloaded last.
 **Variants** again. Repeat. Then **Savedna**.
 
 **Start over completely**
-`Variantrate 0` → **Variants**. Nine unrelated seeds instead of nine relatives.
+`Variantrate 0` → **Variants**. A batch of unrelated seeds instead of relatives.
 
 **Get out of a dull region fast**
 **Evolve** with `Evolvesteps 20`. Then go back to picking by eye.

@@ -39,11 +39,10 @@ you have customised is left alone.
 
 ## The loop
 
-![Variant browser](docs/variant-grid.jpg)
-
-Pulse **Variants** and nine genomes are grown side by side, each numbered. Find one
-you like, set **Pick** to its number, pulse **Pickvariant** — that genome becomes the
-current one. Pulse **Variants** again and the next nine are its children.
+Pulse **Variants** and `Variantcount` genomes are grown side by side, each numbered —
+anything from 1 to 25, nine by default. Find one you like, set **Pick** to its number,
+pulse **Pickvariant** — that genome becomes the current one. Pulse **Variants** again
+and the next batch are its children.
 
 Keep choosing and the population walks toward what you keep picking. **Savedna** keeps
 a genome as a small JSON file.
