@@ -17,6 +17,15 @@ Grasshopper — <https://github.com/johnharding/Embryo>.
 Everything it grows — TOPs, CHOPs, SOPs, POPs, DATs, materials — resolves into a
 single output called `embryoOut`. One visual result, always.
 
+<p align="center">
+  <img src="docs/example-output.jpg" alt="A network grown by TDEmbryo" width="620">
+</p>
+
+<p align="center">
+  <sub>One frame of a 14-cell genome. The output is normally <em>moving</em> — the
+  CHOP branch drives parameters across the whole graph.</sub>
+</p>
+
 ---
 
 ## Requirements
