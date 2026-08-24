@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# genome library written by Savedna
+dna/
