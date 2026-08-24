@@ -1,8 +1,10 @@
+<p align="center">
+  <img src="docs/TDEmbryo-logo.png" alt="TDEmbryo" width="200">
+</p>
+
 # TDEmbryo
 
 **A TouchDesigner network that grows itself.**
-
-![Generated output](docs/output.jpg)
 
 TDEmbryo writes TouchDesigner networks from a genome. You give it a vocabulary of
 operator types; it decides which to create, how to wire them, what to set their
