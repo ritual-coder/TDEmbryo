@@ -29,7 +29,6 @@ FINAL_OUT_NAME = 'embryoOut'
 
 #: Operators of the output stage that turns the per-family chains into one image.
 RENDER_GEO = 'embryoGeo'
-RENDER_GEO_SELECT = 'sel'
 RENDER_CAM = 'embryoCam'
 RENDER_LIGHT = 'embryoLight'
 RENDER_TOP = 'embryoRender'
@@ -43,6 +42,28 @@ FIT_TOP = 'embryoFit'
 #: The name is kept so ClearNetwork still sweeps ones built by older versions.
 ANIM_TOP = 'embryoAnim'
 DRIVE_CHOP = 'embryoDrive'
+#: The user's own CHOP (the Drivechop parameter) pulled into the COMP -- a wire
+#: cannot cross a COMP boundary -- and its merge with the generated chain.
+DRIVE_IN = 'embryoDriveIn'
+DRIVE_MERGE = 'embryoDriveMerge'
+#: Knob1..KnobN on the Embryo COMP, read into the drive by a constantCHOP.
+DRIVE_KNOBS = 'embryoKnobs'
+KNOB_COUNT = 8
+#: Your own operators (the Sources parameter) pulled in as genome inputs:
+#: family -> (select operator, its OP parameter).
+SOURCE_PREFIX = 'embryoIn'
+SOURCE_SELECT = {
+    'TOP': ('selectTOP', 'top'),
+    'CHOP': ('selectCHOP', 'chops'),
+    'SOP': ('selectSOP', 'sops'),
+    'POP': ('selectPOP', 'pop'),
+    'DAT': ('selectDAT', 'dat'),
+}
+#: A GenePool COMP with in/out operators inside is ONE gene, grown as a copy
+#: with its contents. Its pool type is this prefix + the COMP's name, and the
+#: copy carries a tag with the same key so its spec can be found again.
+COMP_GENE_PREFIX = 'comp:'
+COMP_GENE_TAG = 'embryoGene='
 ANALYZER_NAME = 'embryoAnalyzer'
 
 #: Name patterns produced by v1 of the engine (and by the analyzer, whose nodes
@@ -235,6 +256,40 @@ MAT_ASSIGN = True
 #: engine keeps working when Derivative adds or renames maps.
 MAT_TEXTURE = True
 
+#: Bridge: when the pool has NO MAT, the engine may insert one so a generated
+#: TOP becomes the surface of the rendered geometry. Off until a mutation turns
+#: the genome's bridge gene on, then on with probability Bridgechance.
+#: ``type -> its colour-map slot`` (verified on 2025.33230): the image goes in
+#: the slot that shows it, not in a gene-picked specular or emit map.
+BRIDGE_MAT = 'embryoBridgeMat'
+BRIDGE_MATERIALS = {
+    'phongMAT': 'colormap',
+    'pbrMAT': 'basecolormap',
+    'constantMAT': 'colormap',
+}
+DEFAULT_BRIDGE_CHANCE = 0.5
+
+#: Feedback bridge: the TOP chain through a damped loop (see OutputStage._feedback).
+FEEDBACK_TOP = 'embryoFeedback'
+FEEDBACK_FADE = 'embryoTrailFade'
+FEEDBACK_DRIFT = 'embryoTrailDrift'
+FEEDBACK_TRAIL = 'embryoTrail'
+
+#: Frames the network runs before the Maxcookms watch judges per-frame cost.
+COOK_WATCH_FRAMES = 20
+
+#: Asynchronous Evolve: frames a candidate settles before it is scored, the
+#: gap between its two samples when motion counts, and the mean per-pixel
+#: change over that gap that scores full motion (1.0).
+EVOLVE_SETTLE_FRAMES = 3
+EVOLVE_MOTION_GAP = 10
+EVOLVE_MOTION_FULL = 0.15
+#: Largest Population the population Evolve accepts (each one is a build).
+POPULATION_MAX = 32
+
+#: Folder (beside the project) that Bake saves .tox files into.
+BAKE_FOLDER = 'baked'
+
 #: Texture slots skipped when picking one.
 #:
 #: Not because they do not work, but because they need geometry ATTRIBUTES the
@@ -330,7 +385,6 @@ DEFAULT_PAR_RANGE = (-1.0, 1.0)
 #: COUNT_CLAMP above is deliberately NOT exposed alongside it. That one is a
 #: safety limit on allocation counts, not an aesthetic dial -- widening it lets
 #: a seed ask for a sphere with thousands of rows.
-SANE_PAR_RANGE = (-10.0, 10.0)
 DEFAULT_METRIC_RANGE = 10.0
 
 #: How many parameters get mutated per node, inclusive.
@@ -377,6 +431,8 @@ DEFAULT_REMOVE_DEAD = False
 #: bought nothing further. Some genomes still come out faint, because a single
 #: chain of contrast-reducing filters washes out no matter which end you take;
 #: converge mode hides that by mixing branches, select mode cannot.
+#: Known limit: the check runs during build(), BEFORE metric genes are applied,
+#: so it judges default parameters (output selection must precede metrics).
 OUTPUT_VIABILITY_MIN = 0.15
 
 #: Points sampled per axis when judging viability. A uniform image is uniform
@@ -404,12 +460,6 @@ FITNESS_WEIGHTS = {
     'entropy': 0.20,
     'colour': 0.15,
 }
-
-#: Exposure MULTIPLIES the content score rather than adding to it. As a
-#: weighted term it handed a flat mid-grey a free 0.10 for being well exposed,
-#: which is exactly backwards -- there was nothing there to expose. As a gain it
-#: leaves a good image alone and pushes a black or blown one to zero.
-FITNESS_EXPOSURE_GAIN = True
 
 # ---------------------------------------------------------------------------
 # Variant browser
@@ -546,7 +596,11 @@ DNA_DEFAULT_FOLDER = 'dna'
 #: genome JSON as Python and the whole package fails to import.  Never give a
 #: DAT the same name as a module.
 DNA_DAT_NAME = 'embryoDna'
-DEFAULT_NODE_COUNT = 20
+
+#: Text DAT holding earlier genomes (JSON list, newest last) for Back.
+HISTORY_DAT = 'embryoHistory'
+HISTORY_SIZE = 20
+DEFAULT_NODE_COUNT = 24
 DEFAULT_OPTIONAL_INPUT_CHANCE = 0.75
 
 #: How far back a node may reach for its inputs, counted in cells of the SAME

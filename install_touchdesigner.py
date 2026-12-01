@@ -103,6 +103,8 @@ def _pars(comp, package_root):
     have = {p.name for p in comp.customPars}
 
     def add(page, kind, nm, help_text, default=None, lo=None, hi=None):
+        # shortcut: an existing par is never updated (default, range, menu,
+        # help), so a release that changes one must add a migration step here.
         if nm in have:
             return None
         par = getattr(page, 'append' + kind)(nm)[0]
@@ -122,8 +124,33 @@ def _pars(comp, package_root):
     add(main, 'Float', 'Chopdrive',
         'Share of mutated parameters driven by the CHOP chain instead of held '
         'constant. This is how CHOPs reach the whole network.', 0.35, 0.0, 1.0)
+    add(main, 'CHOP', 'Drivechop',
+        'Your own CHOP (audio analysis, MIDI, LFOs) merged into the drive, so its '
+        'channels animate the network too. Must be outside this COMP. Takes effect '
+        'on the next build: pulse Regenerate after changing it.')
+    add(main, 'Str', 'Sources',
+        'Your own operators outside this COMP (a webcam TOP, a scene SOP, an LFO '
+        'CHOP...), space-separated: names of siblings or full paths. The genome may '
+        'wire them in like any other input. Pulse Regenerate after changing it.')
+    add(main, 'Float', 'Maxcookms',
+        'Shortly after each build, bypass any generated node whose CPU cook costs '
+        'more than this many milliseconds EVERY frame. 0 = off (the default: a '
+        'timing makes builds depend on machine load). GPU time is not measured.', 0.0, 0.0, 100.0)
+    add(main, 'Float', 'Bridgechance',
+        'When the pool has no MAT, the chance that a MUTATED genome inserts one '
+        'textured by a generated TOP. Seeds and older genomes never do until a '
+        'mutation switches their bridge gene on. 0 = never.', 0.5, 0.0, 1.0)
+    # A WH par is stored as Outputresw/Outputresh, so add()'s name check cannot
+    # see it; append it by hand once.
+    if 'Outputresw' not in have:
+        for par, value in zip(main.appendWH('Outputres'), (1280, 720)):
+            par.default = par.val = value
+            par.normMin, par.normMax = 16, 3840
+            par.help = ('Size of embryoOut and the render feeding it. Pulse '
+                        'Regenerate after changing it.')
     add(main, 'Int', 'Maxanimated',
-        'Cap on how many nodes may be animated by the CHOP chain. 0 = no cap.',
+        'Cap on how many nodes may be animated by the CHOP chain (the geometry '
+        'spin is extra). 0 = no cap.',
         0, 0, 60)
     outp = add(main, 'Menu', 'Outputmode',
                "How the result is chosen. 'converge' merges every loose end. "
@@ -148,13 +175,14 @@ def _pars(comp, package_root):
         'In select mode, delete the neutral genes instead of leaving them '
         'inert. Off keeps them visible and reachable by mutation.', False)
     add(main, 'Int', 'Levelsback',
-        'How far back a node may reach for inputs (CGP levels-back). '
+        'How many earlier same-family cells a node may take inputs from '
+        '(CGP levels-back). '
         '0 = unlimited, which starves the tail of the genome.', 4, 0, 24)
     add(main, 'Toggle', 'Assignmetrics', 'Apply metric genes to operator parameters.', True)
     add(main, 'Float', 'Metricrange',
-        'Symmetric bound on mutated parameter values -- the original engine '
-        'exposed exactly this as Interval(-10, 10). Allocation counts keep '
-        'their own hard limit regardless.', 10.0, 0.1, 50.0)
+        'Symmetric bound on mutated parameter values; narrows each slider '
+        'range, never widens it (as Interval(-10, 10) in the original). '
+        'Allocation counts keep their own hard limit regardless.', 10.0, 0.1, 50.0)
     add(main, 'Toggle', 'Debug', 'Print build progress to the textport.', True)
     add(main, 'Str', 'Genepool', 'Child COMP whose children define the vocabulary.', 'GenePool')
 
@@ -163,6 +191,8 @@ def _pars(comp, package_root):
                     ('Randomseed', 'Roll a new master seed and grow it.'),
                     ('Regenerate', 'Rebuild the current genome (use after editing GenePool).'),
                     ('Mutate', 'Perturb the current genome by Mutaterate and rebuild.'),
+                    ('Back', 'Return to the previous genome (up to 20 steps back).'),
+                    ('Bake', 'Copy the current network into a standalone COMP and save it as a .tox.'),
                     ('Clearnet', 'Destroy every generated operator.'),
                     ('Variants', 'Grow several variants into the thumbnail grid.'),
                     ('Pickvariant', 'Keep the variant named by Pick.')]:
@@ -172,13 +202,48 @@ def _pars(comp, package_root):
         'Hill climb: mutate, score the output, keep the improvements. Use '
         'converge with Mutaterate around 0.1, or select with 0.3-0.5 -- '
         'select mutations are mostly neutral, so a low rate barely moves it.')
+    mode = add(actions, 'Menu', 'Evolvemode',
+               "'hillclimb' improves one genome step by step. 'population' breeds a "
+               "Population of genomes with crossover, Evolvesteps generations long: "
+               "slower, but less likely to settle on the first good look.")
+    if mode is not None:
+        mode.menuNames = ['hillclimb', 'population']
+        mode.menuLabels = ['Hill climb', 'Population']
+        mode.default = 'hillclimb'
+        mode.val = 'hillclimb'
+    add(actions, 'Int', 'Population',
+        'Genomes per generation in population mode. Each is one build, so a run '
+        'costs Population x Evolvesteps builds.', 8, 2, 32)
+    add(actions, 'Float', 'Motionweight',
+        'How much Evolve rewards MOTION (frame-to-frame change) against the still-image '
+        'score. 0 = stills only, animation held still while scoring.', 0.0, 0.0, 1.0)
     add(actions, 'Int', 'Evolvesteps', 'How many hill-climbing steps Evolve takes.',
         20, 1, 200)
+    add(actions, 'CHOP', 'Fitnesschop',
+        'Your own score for the pulsed Evolve: the first channel of this CHOP, read '
+        'after each candidate builds; higher is better. Empty = score the image.')
+    for key, value in (('Wcontrast', 0.35), ('Wdetail', 0.30), ('Wentropy', 0.20),
+                       ('Wcolour', 0.15)):
+        add(actions, 'Float', key,
+            f'Weight of {key[1:]} in the image score (Evolve, Variants, RankSeeds). '
+            f'Relative: only the proportions matter.', value, 0.0, 1.0)
     add(actions, 'Int', 'Variantcount', 'How many variants the grid shows.', 9, 1, 25)
     add(actions, 'Float', 'Variantrate',
         'Mutation rate for variants. Above zero each is a mutation of the '
         'current genome; at zero they are independent random seeds.', 0.35, 0.0, 1.0)
-    add(actions, 'Int', 'Pick', 'Which variant Pickvariant keeps.', 0, 0, 24)
+    add(actions, 'Int', 'Pick', 'Which variant Pickvariant keeps (and Breed\'s first parent).', 0, 0, 24)
+    add(actions, 'Int', 'Pick2', 'Breed\'s second parent.', 1, 0, 24)
+    add(actions, 'Pulse', 'Breed',
+        'Cross the variants named by Pick and Pick2; the child becomes the current genome.')
+
+    knobs = _page(comp, 'Knobs')
+    add(knobs, 'Int', 'Knobcount',
+        'How many Knobs join the CHOP drive (0 = none). Pulse Regenerate after '
+        'changing it; moving a knob needs no rebuild.', 0, 0, 8)
+    for i in range(1, 9):
+        add(knobs, 'Float', f'Knob{i}',
+            f'Live control {i}: animates the parameters bound to drive channel knob{i}.',
+            0.5, 0.0, 1.0)
 
     setup = _page(comp, 'Setup')
     path_par = add(setup, 'Folder', 'Embryopath',
@@ -247,8 +312,6 @@ def _gene_pool(comp, reset=False):
     # (To clean up a pool that already went red without recreating it: turn
     # cooking off first, THEN remove the wires. The operators keep the clean
     # state from their last good cook.)
-    pool.allowCooking = False
-
     return pool
 
 
@@ -277,8 +340,8 @@ def _dispatcher(comp):
     dat.nodeWidth, dat.nodeHeight = TILE_W, TILE_H
     dat.viewer, dat.activeViewer = True, False
     dat.par.op = comp
-    dat.par.pars = ('Generate Randomseed Regenerate Mutate Clearnet Evolve '
-                    'Variants Pickvariant Savedna Loaddna Reloadcode')
+    dat.par.pars = ('Generate Randomseed Regenerate Mutate Back Bake Clearnet Evolve '
+                    'Variants Pickvariant Breed Savedna Loaddna Reloadcode')
     dat.par.onpulse = True
 
     body = '''\tcomp = par.owner
@@ -292,14 +355,20 @@ def _dispatcher(comp):
 \t\tengine.Regenerate()
 \telif par.name == 'Mutate':
 \t\tengine.Mutate(comp.par.Mutaterate.eval())
+\telif par.name == 'Back':
+\t\tengine.Back()
+\telif par.name == 'Bake':
+\t\tengine.Bake()
 \telif par.name == 'Clearnet':
 \t\tengine.ClearNetwork()
 \telif par.name == 'Evolve':
-\t\tengine.Evolve()
+\t\tengine.StartEvolve()
 \telif par.name == 'Variants':
 \t\tengine.Variants()
 \telif par.name == 'Pickvariant':
 \t\tengine.PickVariant()
+\telif par.name == 'Breed':
+\t\tengine.Breed()
 \telif par.name == 'Savedna':
 \t\tengine.SaveDNA()
 \telif par.name == 'Loaddna':
@@ -307,14 +376,9 @@ def _dispatcher(comp):
 \telif par.name == 'Reloadcode':
 \t\tcomp.op('EmbryoExt').module.Reload()
 \treturn'''
-    marker = '\t\tpar: The Par object that was pulsed\n\t"""\n'
-    text = dat.text
-    if marker in text and 'engine = comp.ext.Embryo' not in text:
-        head, _, tail = text.partition(marker)
-        # Replace only the stub body of onPulse, leaving every other callback
-        # signature in the template untouched.
-        stub_end = tail.index('\n\n') if '\n\n' in tail else len(tail)
-        dat.text = head + marker + body + tail[stub_end:]
+    # Own the whole text: patching TD's template broke silently whenever its
+    # wording changed, and never picked up new pulses on re-install.
+    dat.text = 'def onPulse(par):\n' + body + '\n'
     return dat
 
 
@@ -325,7 +389,7 @@ def _docs(comp):
     dat.nodeWidth, dat.nodeHeight = TILE_W, TILE_H
     dat.viewer, dat.activeViewer = True, False
     if not (dat.text or '').strip():
-        dat.text = ('# Embryo\n\nSee embryo/README.md next to the project for the '
+        dat.text = ('# Embryo\n\nSee README.md and MANUAL.md beside the embryo package for the '
                     'full description; this COMP grows a CGP network into one output '
                     'at embryoOut.\n')
     return dat

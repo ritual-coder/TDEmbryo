@@ -70,10 +70,9 @@ class Fitness:
             'exposure': exposure,
         }
         metrics['content'] = self._combine(metrics)
-        # Exposure gates rather than contributes: see FITNESS_EXPOSURE_GAIN.
-        metrics['score'] = (metrics['content'] * exposure
-                            if config.FITNESS_EXPOSURE_GAIN else
-                            self._combine(dict(metrics, exposure=exposure)))
+        # Exposure MULTIPLIES rather than adds: as a weighted term it gave a flat
+        # mid-grey a free 0.10 for being "well exposed" with nothing to expose.
+        metrics['score'] = metrics['content'] * exposure
         metrics['samples'] = n
         return metrics
 

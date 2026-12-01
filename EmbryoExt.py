@@ -28,7 +28,12 @@ def _package_root() -> Path:
     """Folder containing the ``embryo`` package."""
     par = _COMP.par['Embryopath']
     folder = par.eval().strip() if par is not None else ''
-    return Path(folder).expanduser() if folder else Path(project.folder)
+    # A stale path (repo moved, .toe shared) falls back instead of breaking.
+    if folder and Path(folder).expanduser().is_dir():
+        return Path(folder).expanduser()
+    if folder:
+        print(f'Embryo WARNING: Embryopath {folder!r} does not exist; using {project.folder}.')
+    return Path(project.folder)
 
 
 def _ensure_importable() -> str:
@@ -63,5 +68,16 @@ def Reload():
     from embryo.engine import EmbryoEngine
     from embryo.dna import DNA
 
-    _COMP.par.reinitextensions.pulse()
-    print(f'Embryo: reloaded from {_package_root()} and re-initialised.')
+    # Every Embryo COMP shares the reloaded modules, so every one must move to
+    # the new class: an old engine left running on new modules raised
+    # "'GraphBuilder' object has no attribute 'knob_count'" on its next build.
+    comps = [_COMP]
+    for dat in root.findChildren(name='EmbryoExt'):  # noqa: F821 (TD global)
+        comp = dat.parent()
+        if comp is not _COMP and 'EmbryoExt' in str(comp.par.ext0object.val):
+            dat.module.EmbryoEngine, dat.module.DNA = EmbryoEngine, DNA
+            comps.append(comp)
+    for comp in comps:
+        comp.par.reinitextensions.pulse()
+    print(f'Embryo: reloaded from {_package_root()} and re-initialised '
+          f'{len(comps)} Embryo COMP(s).')

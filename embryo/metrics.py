@@ -27,13 +27,11 @@ class MetricAssigner:
 
     def __init__(self, log: Log,
                  pars_per_node: tuple[int, int] = config.PARS_PER_NODE,
-                 mutate_toggles: bool = True,
                  par_range: float = config.DEFAULT_METRIC_RANGE):
         self.log = log
-        #: Symmetric bound on every mutated value. See config.SANE_PAR_RANGE.
+        #: Symmetric bound on every mutated value. See config.DEFAULT_METRIC_RANGE.
         self.par_range = par_range
         self.pars_per_node = pars_per_node
-        self.mutate_toggles = mutate_toggles
         self._cache: dict[str, list[str]] = {}
         #: [(cell, [Par, ...])] recorded by apply(), reused by bind_modulation().
         self._assigned: list = []
@@ -60,7 +58,7 @@ class MetricAssigner:
 
     def bind_modulation(self, drive_name: str, channels: list[str],
                         fraction: float, exclude_ids: set | None = None,
-                        max_nodes: int = 0) -> int:
+                        max_nodes: int = 0, style_gene: int = 0) -> int:
         """Turn a share of the assigned constants into CHOP-driven expressions.
 
         This is what lets the CHOP branch reach the whole network.  Each
@@ -82,6 +80,12 @@ class MetricAssigner:
 
         Must run after the drive CHOP exists, otherwise every expression
         references a missing operator.
+
+        ``style_gene`` 0 is the classic binding: linear, full range, channels
+        spread evenly -- byte-for-byte what earlier versions wrote. Non-zero
+        (the genome's modulation-style switch, on once mutated) gives each
+        parameter a shape and a depth around its own tuned value, and couples
+        the bindings into 1-3 gestures that share a channel.
         """
         if not channels or fraction <= 0.0:
             return 0
@@ -155,15 +159,28 @@ class MetricAssigner:
         if bindings:
             offset = derive(bindings[0][0].metric_gene, 'modoffset') % len(channels)
 
+        # Gestures: with styles on, the bindings share 1-3 genome-picked
+        # channels, so parameters move TOGETHER (scale with rotation with
+        # colour) instead of each wobbling on its own channel.
+        gesture = gesture_channels(channels, style_gene) if style_gene else channels
+
         bound = 0
         for index, (cell, par, low, high) in enumerate(bindings):
             try:
+                channel = gesture[(index + offset) % len(gesture)]
+                if style_gene:
+                    par.expr = styled_expression(
+                        drive_name, channel, derive(style_gene, cell.metric_gene, par.name),
+                        low, high, float(par.eval()))
+                    bound += 1
+                    continue
                 centre = (low + high) * 0.5
                 half = (high - low) * 0.5
-                channel = channels[(index + offset) % len(channels)]
                 # The drive is already folded into [-1, 1], so centre +/- half
                 # spans exactly the range the constant would have used.
-                par.expr = (f"op('{drive_name}')['{channel}'] * {half:.6g} "
+                # `or 0`: a channel that vanished (Drivechop deleted or renamed
+                # after the build) reads as 0 instead of erroring None * float.
+                par.expr = (f"(op('{drive_name}')['{channel}'] or 0) * {half:.6g} "
                             f"+ {centre:.6g}")
                 bound += 1
             except Exception as exc:
@@ -180,7 +197,11 @@ class MetricAssigner:
         return bound
 
     def _apply_to_cell(self, cell: 'Cell') -> int:
-        candidates = self._mutable_pars(cell.op)
+        candidates = [p for p in self._mutable_pars(cell.op)
+                      if p.name not in cell.locked]   # hand-set in the pool: kept
+        if cell.spec is not None and cell.spec.op_type.startswith(config.COMP_GENE_PREFIX):
+            # Your COMP's own controls, never TouchDesigner's COMP settings.
+            candidates = [p for p in candidates if p.isCustom]
         if not candidates:
             return 0
 
@@ -217,8 +238,6 @@ class MetricAssigner:
                 if not par.isNumber or par.readOnly:
                     continue
                 if par.isPulse or par.isMomentary or par.isMenu:
-                    continue
-                if par.isToggle and not self.mutate_toggles:
                     continue
                 if par.name.lower() in config.BLOCKED_PAR_NAMES:
                     continue
@@ -262,7 +281,7 @@ class MetricAssigner:
 
         Starts from the UI slider range (``normMin``/``normMax``), which is the
         designer's own statement of "this is the useful span".  That range is
-        then clamped: globally to :data:`config.SANE_PAR_RANGE`, and much
+        then clamped: globally to ``Metricrange`` (:attr:`par_range`), and much
         harder for parameters whose name marks them as an allocation count.
         """
         low = _as_float(getattr(par, 'normMin', None), config.DEFAULT_PAR_RANGE[0])
@@ -292,6 +311,61 @@ class MetricAssigner:
             pass
 
         return low, high
+
+
+#: How a drive value v in [-1, 1] is shaped before it moves a parameter.
+#: Every shape maps [-1, 1] into [-1, 1], so the result never leaves the
+#: parameter's band. ``(name, template, weight)``; {n}/{t}/{k} are filled per
+#: binding from the gene.
+SHAPES = (
+    ('linear', 'v', 3),
+    ('eased', 'v*abs(v)', 2),                              # slow, then sudden
+    ('root', 'abs(v)**0.5*(1 if v >= 0 else -1)', 1),      # sudden, then slow
+    ('stepped', 'round(v*{n})/{n}', 2),                    # jumps, rhythmic
+    ('gate', '(1 if v > {t} else -1)', 1),                 # snaps on a threshold
+    ('inverted', '-v', 1),
+    ('rectified', 'abs(v)*2-1', 1),                        # bounces
+    ('wrapped', '((v*{k}+1) % 2)-1', 1),                   # keeps cycling round
+)
+
+
+def gesture_channels(channels: list, style_gene: int) -> list:
+    """The 1-3 drive channels a styled genome's animation shares.
+
+    One function for the parameter bindings AND the geometry spin, so the
+    spin turns with the same gesture as everything else.
+    """
+    count = 1 + derive(style_gene, 'gestures') % min(3, len(channels))
+    return sorted(channels, key=lambda ch: derive(style_gene, 'gesture', ch))[:count]
+
+
+def styled_expression(drive: str, channel: str, gene: int, low: float, high: float,
+                      current: float) -> str:
+    """A shaped, depth-limited modulation expression for one parameter.
+
+    Depth is skewed small (``0.08 + 0.92 u^2``: median ~0.31): most parameters
+    wobble around the value their metric gene tuned, a few swing wide -- the
+    contrast is what reads as intent. The band is centred on that tuned value,
+    pushed inward just enough to stay inside ``[low, high]``.
+    """
+    total = sum(weight for _, _, weight in SHAPES)
+    pick = derive(gene, 'shape') % total
+    for name, template, weight in SHAPES:
+        if pick < weight:
+            break
+        pick -= weight
+    shape = template.format(n=2 + derive(gene, 'steps') % 3,
+                            t=round(derive_unit(gene, 'gate') - 0.5, 3),
+                            k=2 + derive(gene, 'wrap') % 3)
+    depth = 0.08 + 0.92 * derive_unit(gene, 'depth') ** 2
+    amp = (high - low) * 0.5 * depth
+    centre = min(max(current, low + amp), high - amp)
+    # Shrink AFTER clamping the centre: the expression prints 6 significant
+    # digits, and a band touching the edge rounded to -2.000003 against a
+    # floor of -2 in testing. 0.1% of the swing is far above that rounding.
+    amp *= 0.999
+    return (f"{centre:.6g} + {amp:.6g} * (lambda v: {shape})"
+            f"(float(op('{drive}')['{channel}'] or 0))")
 
 
 def _as_float(value, default: float) -> float:

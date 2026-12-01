@@ -28,6 +28,11 @@ from .log import Log
 from .output import OutputStage
 
 
+def _out(op):
+    """What to wire FROM: a COMP gene connects through its output connector."""
+    return op.outputConnectors[0] if getattr(op, 'isCOMP', False) else op
+
+
 @dataclass
 class Cell:
     """One expressed gene: the operator plus the genes that produced it."""
@@ -52,8 +57,15 @@ class Cell:
     #: nothing right now, and a mutation can bring it back.
     active: bool = True
 
+    #: Parameters copied from the user's own pool operator (their clip, text,
+    #: colour...). Metric genes never touch these: hand-set means intended.
+    locked: frozenset = frozenset()
+
     @property
     def family(self) -> str:
+        # A COMP gene counts as the family of its out operator (TOP, CHOP...).
+        if self.spec is not None and self.spec.op_type.startswith(config.COMP_GENE_PREFIX):
+            return self.spec.family
         try:
             return self.op.family
         except Exception:
@@ -81,6 +93,7 @@ class BuildStats:
     cleared: int = 0
     pruned: int = 0
     healed: int = 0
+    slow: int = 0
     families: dict = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -91,6 +104,7 @@ class BuildStats:
             + (f' [{fam}]' if fam else '')
             + (f', {self.pruned} neutral' if self.pruned else '')
             + (f', {self.healed} bypassed' if self.healed else '')
+            + (f', {self.slow} over the cook budget' if self.slow else '')
             + (f' ({self.failed} failed)' if self.failed else '')
         )
 
@@ -111,6 +125,27 @@ class GraphBuilder:
         self.output_mode = output_mode
         self.remove_dead = remove_dead
         self.family_mode = config.DEFAULT_FAMILY_MODE
+        #: Off when Chopdrive is 0: no geometry spin, no forced timeslice, and
+        #: stock time expressions (noiseSOP's tz = absTime.seconds) frozen.
+        self.animate = True
+        #: The user's own CHOP merged into the drive (Drivechop), or None.
+        self.drive_source = None
+        #: (width, height) of embryoOut and everything pinned to it (Outputres).
+        self.output_resolution = config.OUTPUT_RESOLUTION
+        #: Probability a mutated bridge gene is on (Bridgechance).
+        self.bridge_chance = config.DEFAULT_BRIDGE_CHANCE
+        #: Per-cell type names to resolve against a changed pool (or None),
+        #: and the types the last build actually used, per cell.
+        self.resolve_types = None
+        self.built_types: list = []
+        #: True once the genome's modulation-style switch is on (set per build).
+        self.styled = False
+        #: Your own operators outside the COMP (Sources), offered as inputs.
+        self.sources: list = []
+        #: How many Knob parameters feed the drive (0 = none).
+        self.knob_count = 0
+        #: The genome-input cells made from :attr:`sources` this build.
+        self.inputs: list[Cell] = []
         self.cells: list[Cell] = []
         self.stats = BuildStats()
         #: family -> chain-end operator, produced by :meth:`converge`.
@@ -189,6 +224,7 @@ class GraphBuilder:
     def build(self, dna: DNA) -> BuildStats:
         self.stats = BuildStats()
         self.stats.cleared = self.clear()
+        self.create_sources()
         self.create_cells(dna)
         self.connect()
         self.repair()
@@ -204,6 +240,34 @@ class GraphBuilder:
             self.stats.families[family] = self.stats.families.get(family, 0) + 1
         return self.stats
 
+    # -- pass 0 ---------------------------------------------------------
+
+    def create_sources(self) -> None:
+        """Your own operators (Sources) as genome inputs, like CGP's program inputs.
+
+        Each is pulled in by a select operator -- a wire cannot cross the COMP
+        boundary -- and is always within reach of the cells of its family,
+        whatever Levelsback says. Indexes are negative so they never collide
+        with a genome cell. None set, nothing created: seeds build as before.
+        """
+        self.inputs = []
+        for n, source in enumerate(self.sources):
+            op_type, par_name = config.SOURCE_SELECT[source.family]
+            node = self._create(op_type, f'{config.SOURCE_PREFIX}_{n}')
+            if node is None:
+                continue
+            try:
+                setattr(node.par, par_name, node.relativePath(source))
+            except Exception as exc:
+                self.log.error(f'could not read Source {source.path}', exc)
+            self._place(node, n)
+            cell = Cell(index=-1 - n, op=node, spec=self.pool.spec_for(node),
+                        role='input', mutable=False)
+            self.cells.append(cell)
+            self.inputs.append(cell)
+        if self.inputs:
+            self.log.info(f'Sources: {", ".join(s.path for s in self.sources)}.')
+
     # -- pass 1 ---------------------------------------------------------
 
     def create_cells(self, dna: DNA) -> None:
@@ -215,6 +279,12 @@ class GraphBuilder:
         user weights the pool by dropping three Noise TOPs into the GenePool.
         """
         usable = self.pool.usable_types
+        exemplars = self.pool.usable_exemplars
+        self.built_types = []
+        by_name: dict = {}
+        for position, name in enumerate(usable):
+            by_name.setdefault(name, []).append(position)
+        resolved, missing = 0, []
         if not usable:
             self.log.warn('Gene pool is empty after characterisation; nothing to build.')
             return
@@ -237,7 +307,27 @@ class GraphBuilder:
             forced = self._family_first(forced)
 
         for i, gene in enumerate(dna.function_genes):
-            op_type = forced[i] if i < len(forced) else usable[gene % len(usable)]
+            wanted = (self.resolve_types[i] if self.resolve_types
+                      and i < len(self.resolve_types) else None)
+            if wanted in by_name:
+                # Built as this type before: keep it, even if the pool moved it.
+                positions = by_name[wanted]
+                op_type = wanted
+                exemplar = exemplars[positions[gene % len(positions)]]
+                resolved += 1
+            elif i < len(forced):
+                if wanted:
+                    missing.append(wanted)
+                op_type = forced[i]
+                exemplar = self.pool.exemplar_for(op_type)
+            else:
+                if wanted:
+                    missing.append(wanted)
+                op_type = usable[gene % len(usable)]
+                # The same index picks the exemplar, so two moviefileinTOPs
+                # with different clips stay two different genes.
+                exemplar = exemplars[gene % len(usable)]
+            self.built_types.append(op_type)
             node = self._create(op_type, f'{config.NODE_PREFIX}_{i}')
             if node is None:
                 self.stats.failed += 1
@@ -246,13 +336,18 @@ class GraphBuilder:
             self.cells.append(Cell(
                 index=i,
                 op=node,
-                spec=self.pool.spec_for(node),
+                spec=self.pool.specs.get(op_type) or self.pool.spec_for(node),
                 function_gene=gene,
                 topology_gene=dna.topology_genes[i],
                 metric_gene=dna.metric_genes[i],
+                locked=self._adopt(node, exemplar),
             ))
             self.stats.created += 1
 
+        if self.resolve_types:
+            self.log.warn(f'Pool changed: {resolved} of {len(dna)} cell(s) kept their operator '
+                          f'type by name' + (f'; not in the pool any more: '
+                          f'{", ".join(sorted(set(missing)))}' if missing else '') + '.')
         self.log.info(f'Created {self.stats.created} node(s) from {len(dna)} gene(s).')
 
     def _family_first(self, types: list[str]) -> list[str]:
@@ -295,9 +390,12 @@ class GraphBuilder:
         buckets: dict[str, list[Cell]] = {}
 
         for cell in self.cells:
+            if cell.role == 'input':
+                continue
             pool_for_family = buckets.setdefault(cell.family, [])
 
-            wanted = self._desired_input_count(cell, bool(pool_for_family))
+            wanted = self._desired_input_count(
+                cell, bool(pool_for_family) or any(s.family == cell.family for s in self.inputs))
             if wanted:
                 self._wire_cell(cell, pool_for_family, wanted)
 
@@ -340,7 +438,7 @@ class GraphBuilder:
             if connector is None:
                 break
             try:
-                connector.connect(source.op)
+                connector.connect(_out(source.op))
                 used.add(source.index)
                 self.stats.wires += 1
             except Exception as exc:
@@ -360,11 +458,13 @@ class GraphBuilder:
         depth at about five because any chain could jump straight back to cell
         zero.  The window equalises participation and deepens the graph.
         """
-        if not candidates:
-            return None
         window = candidates
         if self.levels_back and self.levels_back > 0:
             window = candidates[-self.levels_back:]
+        # Sources are always reachable, like CGP program inputs.
+        window = [s for s in self.inputs if s.family == cell.family] + window
+        if not window:
+            return None
 
         attempts = min(len(window), 8)
         for retry in range(attempts):
@@ -420,7 +520,7 @@ class GraphBuilder:
                 connector = self._free_input_connector(cell.op)
                 if connector is not None:
                     try:
-                        connector.connect(node)
+                        connector.connect(_out(node))
                         self.stats.wires += 1
                     except Exception as exc:
                         self.log.error(f'repair wire into {cell.op.name}', exc)
@@ -433,6 +533,7 @@ class GraphBuilder:
                     topology_gene=derive(cell.topology_gene, 'repair', k),
                     metric_gene=derive_unit(cell.metric_gene, 'repair', k),
                     role='repair',
+                    locked=self._adopt(node, self.pool.exemplar_for(gen_type)),
                 ))
                 self.stats.repaired += 1
 
@@ -457,8 +558,11 @@ class GraphBuilder:
                     continue
                 loose = []
             else:
+                # An unused Source is not a loose end: your webcam should not
+                # appear in the picture unless the genome wired it in.
                 loose = [c for c in self.cells
-                         if c.family == family and c.alive and self._is_loose(c.op)]
+                         if c.family == family and c.alive and c.role != 'input'
+                         and self._is_loose(c.op)]
                 if not loose:
                     continue
                 draw = derive(loose[0].topology_gene, 'converge', family)
@@ -628,7 +732,10 @@ class GraphBuilder:
         for cell in self.cells:
             if cell.role != 'body' and cell.role != 'repair':
                 continue
-            cell.active = (not cell.alive) or (cell.op.id in reached)
+            # MATs are never wired -- finalize() assigns one later -- so they
+            # must not be pruned as neutral before they can be chosen.
+            cell.active = ((not cell.alive) or (cell.op.id in reached)
+                           or cell.family == 'MAT')
 
     def prune(self) -> int:
         """Switch off, or delete, the neutral genes.
@@ -708,7 +815,7 @@ class GraphBuilder:
                     if connector is None:
                         break
                     try:
-                        connector.connect(source)
+                        connector.connect(_out(source))
                         self.stats.wires += 1
                     except Exception as exc:
                         self.log.error(f'converge wire {source.name} -> {combiner.name}', exc)
@@ -719,7 +826,13 @@ class GraphBuilder:
                 # frame around the result stays predictable.
                 self.cells.append(Cell(
                     index=len(self.cells), op=combiner,
-                    spec=self.pool.spec_for(combiner), role='converge', mutable=True))
+                    spec=self.pool.spec_for(combiner), role='converge', mutable=True,
+                    locked=self._adopt(combiner, self.pool.exemplar_for(combiner_type)),
+                    # Styled genomes give each merge node its own gene; the
+                    # 0.5 default made every merge tune and animate the SAME
+                    # parameters in every build (crossTOP tx/ty, 37 of 20).
+                    metric_gene=(derive_unit(draw, 'merge', family, tier, group_no)
+                                 if self.styled else 0.5)))
                 self.stats.converged += 1
                 next_tier.append(combiner)
 
@@ -762,7 +875,7 @@ class GraphBuilder:
                 dependents.setdefault(source.id, set()).add(cell.op.id)
 
         for pos, cell in enumerate(self.cells):
-            if not cell.alive:
+            if not cell.alive or cell.role == 'input':   # a Source already points at yours
                 continue
             op_type = getattr(cell.op, 'OPType', type(cell.op).__name__)
             try:
@@ -978,6 +1091,46 @@ class GraphBuilder:
         self.stats.healed = total
         return total
 
+    def watch_cook(self, budget_ms: float, recent: int = 3) -> list:
+        """Bypass generated nodes that cost more than ``budget_ms`` EVERY frame.
+
+        Runs frames after the build, once the network has been cooking (see
+        EmbryoEngine._schedule_cook_watch). Only nodes that cooked in the last
+        ``recent`` frames count: a node that cooks once -- a movie's first load,
+        a static heavy noise -- costs nothing per frame. cookTime is INCLUSIVE
+        (a blurTOP pulling a 152 ms noise read 156 ms), so only the most
+        UPSTREAM node over budget in a chain is blamed. CPU only: GPU cook time
+        reads 0 in TD 2025.33230.
+        """
+        now = td.absTime.frame
+        over = {}
+        for cell in self.cells:
+            if not cell.alive or cell.role not in ('body', 'repair', 'converge'):
+                continue
+            try:
+                node = cell.op
+                if node.isCOMP or node.bypass or now - node.cookAbsFrame > recent:
+                    continue
+                if float(node.cookTime) > budget_ms:
+                    over[node.id] = (node, float(node.cookTime))
+            except Exception:
+                continue
+        slow = []
+        for node, ms in over.values():
+            try:
+                if any(src.id in over for src in node.inputs):
+                    continue                    # its time is mostly its input's
+                node.bypass = True
+                slow.append((node.name, round(ms, 1)))
+            except Exception as exc:
+                self.log.error(f'could not bypass slow {node.name}', exc)
+        if slow:
+            self.log.warn(f'Bypassed {len(slow)} node(s) costing over Maxcookms '
+                          f'{budget_ms:g} every frame: '
+                          + ', '.join(f'{n} {ms} ms' for n, ms in slow[:5]))
+        self.stats.slow = len(slow)
+        return slow
+
     # -- pass 8 ---------------------------------------------------------
 
     def relayout(self) -> None:
@@ -1073,20 +1226,36 @@ class GraphBuilder:
 
     def _create(self, op_type: str, name: str):
         """Create a tagged operator, or return ``None`` and say why."""
-        op_class = getattr(td, op_type, None)
-        if op_class is None:
-            self.log.warn(f"'{op_type}' is not a TouchDesigner operator type.", once=True)
-            return None
-        try:
-            node = self.owner.create(op_class, name)
-        except Exception as exc:
-            self.log.error(f"could not create {op_type} as '{name}'", exc)
-            return None
+        if op_type.startswith(config.COMP_GENE_PREFIX):
+            # Your own COMP: grown as a copy, contents and all.
+            exemplar = self.pool.exemplar_for(op_type)
+            if exemplar is None:
+                self.log.warn(f"'{op_type}' is not in the GenePool any more.", once=True)
+                return None
+            try:
+                node = self.owner.copy(exemplar, name=name)
+                node.tags.add(config.COMP_GENE_TAG + op_type)
+            except Exception as exc:
+                self.log.error(f"could not copy {exemplar.name} as '{name}'", exc)
+                return None
+        else:
+            op_class = getattr(td, op_type, None)
+            if op_class is None:
+                self.log.warn(f"'{op_type}' is not a TouchDesigner operator type.", once=True)
+                return None
+            try:
+                node = self.owner.create(op_class, name)
+            except Exception as exc:
+                self.log.error(f"could not create {op_type} as '{name}'", exc)
+                return None
         try:
             node.tags.add(config.EMBRYO_TAG)
         except Exception:
             self.log.warn(f'could not tag {name}; it may survive the next clear.', once=True)
-        for par_name, value in config.LIVE_PARS.get(op_type, {}).items():
+        if not self.animate:
+            self._freeze_time(node)
+        for par_name, value in (config.LIVE_PARS.get(op_type, {}).items()
+                                if self.animate else ()):
             # e.g. noiseCHOP without timeslice outputs a constant, so the whole
             # CHOP branch would drive nothing and the output would sit frozen.
             try:
@@ -1104,6 +1273,86 @@ class GraphBuilder:
         except Exception:
             pass
         return node
+
+    def _freeze_time(self, node) -> None:
+        """Pin stock time-driven expressions to their current value."""
+        for par in node.pars():
+            try:
+                if par.mode.name == 'EXPRESSION' and 'absTime' in par.expr:
+                    # Freeze to time ZERO, not to "now": freezing par.eval()
+                    # gave tz 4280.2 in one build and 4280.7 thirty frames
+                    # later, so the same seed rebuilt differently (and Evolve
+                    # compared candidates frozen at different moments). For
+                    # the stock `absTime.seconds`, 0 is exactly its t=0 value.
+                    par.mode = type(par.mode).CONSTANT   # td.ParMode is not on the td module
+                    par.val = 0
+            except Exception as exc:
+                self.log.error(f'could not freeze {node.name}.{par.name}', exc)
+
+    def _adopt(self, node, exemplar) -> frozenset:
+        """Copy the settings the user changed on a pool operator onto ``node``.
+
+        Only constant, non-default, writable values: a clip, a text, a colour.
+        Not OP references (they would point at pool siblings), pulses, or
+        expressions. Returns the names copied, which metrics then leaves alone.
+        A pool nobody customised copies nothing, so its results are unchanged.
+        """
+        if exemplar is None:
+            return frozenset()
+        try:
+            if not exemplar.valid:
+                return frozenset()
+            if config.COMP_GENE_TAG + config.COMP_GENE_PREFIX + exemplar.name in node.tags:
+                # A copy already carries every value; keep the custom
+                # parameters you moved off their default, tune the rest.
+                return frozenset(p.name for p in exemplar.customPars if not p.isDefault)
+            pars = exemplar.pars()
+        except Exception:
+            return frozenset()
+        copied = []
+        for par in pars:
+            try:
+                if (par.isDefault or par.readOnly or par.isOP or par.isPulse
+                        or par.isMomentary or par.page is None
+                        or par.mode.name != 'CONSTANT'):
+                    continue
+                target = node.par[par.name]
+                # Compare with the fresh node, not with par.default: TD creates
+                # a lagCHOP/lfoCHOP with timeslice ON while its default says
+                # off, so isDefault alone flagged an untouched pool as edited.
+                if target is None or target.val == par.val:
+                    continue
+                target.val = par.val
+                copied.append(par.name)
+            except Exception as exc:
+                self.log.warn(f'could not copy {exemplar.name}.{par.name} onto '
+                              f'{node.name}: {exc}', once=True)
+        self._adopt_docked(node, exemplar)
+        return frozenset(copied)
+
+    def _adopt_docked(self, node, exemplar) -> None:
+        """Copy the text of the pool operator's docked DATs onto ``node``'s.
+
+        Companions are named host + suffix (``zz_glsl_pixel``, ``rampTOP_keys``)
+        on both sides, so the suffix pairs them: a glslTOP keeps YOUR shader, a
+        rampTOP your colour keys. Only text/table DATs (an infoDAT is read-only
+        status), and only when the text differs from what TD created -- an
+        untouched pool copies nothing.
+        """
+        try:
+            mine = {d.name[len(node.name):]: d for d in node.docked}
+            theirs = list(exemplar.docked)
+        except Exception:
+            return
+        for source in theirs:
+            target = mine.get(source.name[len(exemplar.name):])
+            try:
+                if (target is None or source.OPType not in ('textDAT', 'tableDAT')
+                        or target.OPType != source.OPType or target.text == source.text):
+                    continue
+                target.text = source.text
+            except Exception as exc:
+                self.log.warn(f'could not copy {source.name} onto {target.name}: {exc}', once=True)
 
     def _place(self, node, index: int) -> None:
         try:

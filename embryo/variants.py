@@ -111,8 +111,8 @@ class VariantBrowser:
         self.genomes.clear()
         self.scores.clear()
         results = []
-        was_debug = self.log.enabled
-        self.log.enabled = False
+        was_muted = self.log.muted
+        self.log.muted = True
         try:
             for index in range(count):
                 if rate > 0.0 and base is not None:
@@ -124,6 +124,15 @@ class VariantBrowser:
                 self.engine.Express(genome)
                 out = self.engine.Out
                 if out is None:
+                    # Blank the cell: otherwise it keeps the PREVIOUS batch's
+                    # thumbnail while Pick reports no variant at that number.
+                    self.log.warn(f'Variant #{index} produced no image; its cell is blank.')
+                    try:
+                        home.inputConnectors[0].disconnect()
+                        fit.cook(force=True)
+                        self._capture(caches[index])
+                    except Exception as exc:
+                        self.log.error(f'could not blank variant #{index}', exc)
                     continue
 
                 # Rewire only the base COMP's input: embryoOut is a new
@@ -141,8 +150,13 @@ class VariantBrowser:
                 self.genomes[index] = genome
                 self.scores[index] = score
                 results.append((index, score))
+
+            # Each Express above replaced the current genome. Put the one we
+            # started from back, or Savedna/Mutate/Variants act on the last variant.
+            if base is not None:
+                self.engine.Express(base)
         finally:
-            self.log.enabled = was_debug
+            self.log.muted = was_muted
             # Drop the one wire that crosses into the base. The thumbnails are
             # frozen caches, so they keep their images with no live input --
             # and destroying embryoOut makes TD heal the connection onto
@@ -161,17 +175,36 @@ class VariantBrowser:
                           f'Set Pick and pulse Pickvariant to keep one.')
         return results
 
-    def pick(self, index: int) -> DNA | None:
-        """Re-express the genome behind one thumbnail."""
-        genome = self.genomes.get(int(index))
-        if genome is None:
-            genome = self._recall(int(index))
+    def genome(self, index: int) -> DNA | None:
+        """The genome behind one thumbnail, surviving an extension re-init."""
+        genome = self.genomes.get(int(index)) or self._recall(int(index))
         if genome is None:
             self.log.warn(f'No variant #{index}. Build some first.')
+        return genome
+
+    def pick(self, index: int) -> DNA | None:
+        """Re-express the genome behind one thumbnail."""
+        genome = self.genome(index)
+        if genome is None:
             return None
         self.engine.Express(genome)
         self.log.info(f'Variant #{index} is now the current genome.')
         return genome
+
+    def breed(self, first: int, second: int) -> DNA | None:
+        """Cross two thumbnails' genomes; the child becomes the current genome."""
+        if int(first) == int(second):
+            # Crossing a genome with itself returns the same genome.
+            self.log.warn(f'Breed needs two different variants; Pick and Pick2 are both {first}.')
+            return None
+        a, b = self.genome(first), self.genome(second)
+        if a is None or b is None:
+            return None
+        child = a.crossover(b)
+        child.lineage['variants'] = [int(first), int(second)]
+        self.engine.Express(child)
+        self.log.info(f'Bred variants #{first} and #{second}; the child is now the current genome.')
+        return child
 
     # ------------------------------------------------------------------
 
@@ -220,7 +253,14 @@ class VariantBrowser:
             fit = home.op(config.VARIANT_FIT) or home.create(
                 td.resolutionTOP, config.VARIANT_FIT)
             fit.par.outputresolution = 'custom'
-            fit.par.resolutionw, fit.par.resolutionh = config.VARIANT_THUMB
+            # Keep the output's aspect inside the thumbnail box: a square or
+            # vertical Outputres squashed into 320x180 would misrepresent it.
+            # The label stage places the thumb at native size, so it centres.
+            box_w, box_h = config.VARIANT_THUMB
+            out_w, out_h = self.engine.OutputResolution
+            scale = min(box_w / out_w, box_h / out_h)
+            fit.par.resolutionw = max(1, round(out_w * scale))
+            fit.par.resolutionh = max(1, round(out_h * scale))
             fit.nodeX, fit.nodeY = 160, 0
             if not fit.inputs:
                 fit.inputConnectors[0].connect(source)

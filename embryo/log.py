@@ -16,17 +16,21 @@ class Log:
     because a silent failure in a generative system just looks like bad art.
     """
 
-    __slots__ = ('enabled', 'prefix', '_warned')
+    __slots__ = ('enabled', 'muted', 'prefix', '_warned')
 
     def __init__(self, enabled: bool = True, prefix: str = 'Embryo'):
         self.enabled = enabled
+        #: Set by batch operations (Variants, Evolve, RankSeeds) around their
+        #: inner builds. Separate from `enabled`, which every build re-reads
+        #: from the Debug parameter and would otherwise switch back on.
+        self.muted = False
         self.prefix = prefix
         # Warnings are deduplicated so a pool problem affecting 40 nodes does
         # not produce 40 identical lines in the textport.
         self._warned: set[str] = set()
 
     def info(self, message: str) -> None:
-        if self.enabled:
+        if self.enabled and not self.muted:
             print(f'{self.prefix}: {message}')
 
     def warn(self, message: str, *, once: bool = False) -> None:

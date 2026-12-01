@@ -19,7 +19,7 @@ Or headless, without TouchDesigner, to breed genomes offline::
 
 from __future__ import annotations
 
-__version__ = '2.0.0'
+__version__ = '3.0.0'
 
 __all__ = [
     'EmbryoEngine', 'DNA', 'GenePool', 'GraphBuilder', 'MetricAssigner',
@@ -61,6 +61,11 @@ def __getattr__(name: str):
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
+#: Every submodule, each after the modules it imports. See reload_all().
+RELOAD_ORDER = ('config', 'log', 'dna', 'fitness', 'genepool', 'metrics',
+                'output', 'builder', 'variants', 'engine')   # output imports metrics
+
+
 def reload_all() -> None:
     """Re-import every Embryo module after editing the source on disk.
 
@@ -87,9 +92,8 @@ def reload_all() -> None:
     # the file on disk is correct, `inspect.getsource` (which reads the FILE)
     # shows the new code -- and the loaded bytecode is still the old one. The
     # test suite asserts this tuple covers the package so a new module cannot
-    # be forgotten the same way.
-    for name in ('config', 'log', 'dna', 'fitness', 'genepool', 'output',
-                 'builder', 'metrics', 'variants', 'engine'):
+    # be forgotten the same way (tests/test_dna.py).
+    for name in RELOAD_ORDER:
         module = sys.modules.get(f'{__name__}.{name}')
         if module is not None:
             importlib.reload(module)

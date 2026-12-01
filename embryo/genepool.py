@@ -75,12 +75,55 @@ def clear_spec_cache() -> None:
     _SPEC_CACHE.clear()
 
 
+def _comp_ports(comp, prefix: str) -> list:
+    """The COMP's own in/out operators (inTOP, outCHOP...), in name order.
+
+    An exact match: infoCHOP or inverseCurveSOP also start with 'in'.
+    """
+    try:
+        return sorted((c for c in comp.children
+                       if c.family in config.SOURCE_SELECT and c.OPType == prefix + c.family),
+                      key=lambda c: c.name)
+    except Exception:
+        return []
+
+
+def comp_gene_key(op) -> str | None:
+    """'comp:<name>' for a pool COMP with an out operator inside, else None.
+
+    Such a COMP is the user's own tool (a glitch, a feedback rig) and is grown
+    whole. A COMP without one -- a light, a camera, an empty base -- keeps its
+    plain type, so pools and genomes that had one build exactly as before.
+    """
+    if not getattr(op, 'isCOMP', False) or not _comp_ports(op, 'out'):
+        return None
+    return config.COMP_GENE_PREFIX + op.name
+
+
+def comp_gene_spec(comp, key: str) -> OpSpec | None:
+    """Family = its first out operator's; inputs = its in operators of that family.
+
+    shortcut: one family per COMP -- in operators of another family are left
+    unwired; a COMP mixing families would need per-connector family routing.
+    """
+    outs = _comp_ports(comp, 'out') if comp is not None else []
+    if not outs:
+        return None
+    family = outs[0].family
+    ins = [c for c in _comp_ports(comp, 'in') if c.family == family]
+    return OpSpec(op_type=key, family=family, min_inputs=len(ins), max_inputs=len(ins))
+
+
 class GenePool:
     """A characterised collection of operator types."""
 
     def __init__(self, log: Log):
         self.log = log
         self.op_types: list[str] = list(config.DEFAULT_OP_POOL)
+        #: The pool operator behind each entry of op_types (None when the pool
+        #: is not a COMP): its hand-set parameters are copied onto every node
+        #: grown from it, so a moviefileinTOP keeps YOUR clip.
+        self.exemplars: list = [None] * len(self.op_types)
         self.specs: dict[str, OpSpec] = {}
         self.generators: dict[str, list[str]] = {}
         self.combiners: dict[str, list[str]] = {}
@@ -106,7 +149,7 @@ class GenePool:
             self.log.warn(f"'{comp_name}' exists but is not a COMP; ignoring it.")
             return False
 
-        scanned = []
+        scanned, exemplars = [], []
         for child in pool_comp.findChildren(depth=1):
             # Skip docked companions.  Several operators auto-create a helper
             # (rampTOP its <name>_keys table, glslTOP its shader DATs); those
@@ -114,12 +157,17 @@ class GenePool:
             # a phantom gene -- and a whole phantom family branch downstream.
             if getattr(child, 'dock', None) is not None:
                 continue
-            scanned.append(getattr(child, 'OPType', type(child).__name__))
+            # Bypassed = switched off: out of the vocabulary, kept in the pool.
+            if getattr(child, 'bypass', False):
+                continue
+            scanned.append(comp_gene_key(child) or getattr(child, 'OPType', type(child).__name__))
+            exemplars.append(child)
         if not scanned:
             self.log.warn(f"'{comp_name}' is empty; falling back to the previous pool.")
             return False
 
         self.op_types = scanned
+        self.exemplars = exemplars
         self.source = comp_name
         unique = len(set(scanned))
         self.log.info(f'Loaded {len(scanned)} genes ({unique} distinct types) from {comp_name}.')
@@ -134,6 +182,7 @@ class GenePool:
         while the log cheerfully reports the default pool is in use.
         """
         self.op_types = list(config.DEFAULT_OP_POOL)
+        self.exemplars = [None] * len(self.op_types)
         self.source = 'built-in default'
         self.log.info(f'Using the built-in default pool ({len(self.op_types)} genes).')
 
@@ -142,6 +191,7 @@ class GenePool:
         if not cleaned:
             return False
         self.op_types = cleaned
+        self.exemplars = [None] * len(cleaned)
         self.source = 'explicit list'
         self.log.info(f'Loaded {len(cleaned)} genes from an explicit pool.')
         return True
@@ -158,6 +208,13 @@ class GenePool:
         """
         self.specs = {}
         for op_type in dict.fromkeys(self.op_types):  # dedupe, keep order
+            if op_type.startswith(config.COMP_GENE_PREFIX):
+                # Read off the user's COMP every time, never cached: its in/out
+                # operators are theirs to edit between builds.
+                spec = comp_gene_spec(self.exemplar_for(op_type), op_type)
+                if spec is not None:
+                    self.specs[op_type] = spec
+                continue
             spec = _SPEC_CACHE.get(op_type, ...)
             if spec is ...:
                 spec = self._probe(owner_comp, op_type)
@@ -239,9 +296,54 @@ class GenePool:
         """Pool entries that survived characterisation, duplicates intact."""
         return [t for t in self.op_types if t in self.specs]
 
+    @property
+    def usable_exemplars(self) -> list:
+        """The pool operator behind each entry of :attr:`usable_types`."""
+        return [e for t, e in zip(self.op_types, self.exemplars) if t in self.specs]
+
+    def fingerprint(self) -> dict:
+        """A short id for this vocabulary: types in order plus hand-set settings.
+
+        Both decide what a genome builds -- the genes index the types, and the
+        settings are copied onto the nodes -- so either changing means a saved
+        genome will no longer rebuild the same network.
+        """
+        import hashlib
+        import json
+        parts = []
+        for op_type, exemplar in zip(self.usable_types, self.usable_exemplars):
+            settings = []
+            try:
+                if exemplar is not None and exemplar.valid:
+                    settings = sorted(f'{p.name}={p.val}' for p in exemplar.pars()
+                                      if not p.isDefault and not p.isOP and p.page is not None
+                                      and p.mode.name == 'CONSTANT')
+                    # A different shader / ramp keys is a different network too.
+                    settings += sorted(
+                        d.name[len(exemplar.name):] + '=' + hashlib.sha256(d.text.encode()).hexdigest()[:8]
+                        for d in exemplar.docked if d.OPType in ('textDAT', 'tableDAT'))
+            except Exception:
+                pass
+            parts.append([op_type, settings])
+        digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12]
+        return {'id': digest, 'genes': len(parts)}
+
+    def exemplar_for(self, op_type: str):
+        """The first pool operator of ``op_type``, or None."""
+        for t, e in zip(self.op_types, self.exemplars):
+            if t == op_type and e is not None:
+                return e
+        return None
+
     def spec_for(self, op) -> OpSpec | None:
         """Look up the spec for a live operator, probing if it came from
         outside the pool (an injected fallback generator, say)."""
+        try:
+            for tag in op.tags:
+                if tag.startswith(config.COMP_GENE_TAG):
+                    return self.specs.get(tag[len(config.COMP_GENE_TAG):])
+        except Exception:
+            pass
         op_type = getattr(op, 'OPType', type(op).__name__)
         spec = self.specs.get(op_type)
         if spec is not None:

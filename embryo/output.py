@@ -27,7 +27,8 @@ import math
 import td
 
 from . import config
-from .dna import derive
+from .dna import BRIDGE_FEEDBACK, BRIDGE_MATERIAL, MODULATION_STYLE, derive, derive_unit
+from .metrics import gesture_channels, styled_expression
 
 
 class OutputStage:
@@ -40,6 +41,9 @@ class OutputStage:
         self.dna = dna
         self.mode = mode
         self.made: list = []
+        #: ids of family->TOP converters; _combine screens them instead of
+        #: laying them over, since their alpha is data, not coverage.
+        self.converted: set = set()
         #: Geometry measurements taken in _frame().
         self._extent = 1.0
         self._radius = 0.87
@@ -63,7 +67,7 @@ class OutputStage:
 
         sources = []
         if stages.get('TOP') is not None:
-            sources.append(stages['TOP'])
+            sources.append(self._feedback(stages['TOP'], column) or stages['TOP'])
 
         # Geometry: whichever of SOP/POP is not being rasterised instead.
         geometry, rasterised = self._split_geometry(stages)
@@ -105,15 +109,16 @@ class OutputStage:
 
         Both are legal for a POP -- ``poptoTOP`` draws the raw point data while
         the renderer lights it as a scene, and the two look nothing alike -- so
-        a route gene picks. SOP has no one-hop path to a TOP at all (there is no
-        soptoTOP), so it always renders.
+        a route gene picks -- in 'convert' mode only; 'render' always renders.
+        SOP has no one-hop path to a TOP at all (there is no soptoTOP), so it
+        always renders.
         """
         geometry, rasterised = [], []
         for index, family in enumerate(config.GEOMETRY_FAMILIES):
             stage = stages.get(family)
             if stage is None:
                 continue
-            can_rasterise = (self.mode != config.FAMILY_MODE_SEPARATE
+            can_rasterise = (self.mode == config.FAMILY_MODE_CONVERT
                              and family in config.TO_TOP_CONVERTERS)
             gene = self.dna.route_gene(index) if self.dna is not None else 0
             if can_rasterise and gene % 2:
@@ -135,14 +140,11 @@ class OutputStage:
         if node is None:
             return None
         try:
-            # ParCollection supports item READS but not item assignment, in
-            # TouchDesigner as well as in the mock -- setattr is the write path.
+            # ParCollection supports item READS but not item assignment --
+            # setattr is the write path.
             setattr(node.par, par_name, node.relativePath(stage))
-            # Pin the size: a converter left on its default rasterises small,
-            # and the composite downstream would adopt that smaller size.
-            if node.par['outputresolution'] is not None:
-                node.par.outputresolution = 'custom'
-                node.par.resolutionw, node.par.resolutionh = config.OUTPUT_RESOLUTION
+            self._size_converter(node)
+            self.converted.add(node.id)
             self.log.info(f'{family} chain rasterised to a TOP via {op_type}.')
         except Exception as exc:
             self.log.error(f'could not convert {family} to a TOP', exc)
@@ -163,7 +165,8 @@ class OutputStage:
         if chop_stage is not None:
             gene = self.dna.route_gene(2) if self.dna is not None else 0
             if (gene % 1000) / 1000.0 < config.CHOP_DRAW_CHANCE:
-                node = self._convert_to_top('CHOP', chop_stage, column + offset)
+                drawn = self._drawable_drive(column + offset) or chop_stage
+                node = self._convert_to_top('CHOP', drawn, column + offset)
                 if node is not None:
                     extra.append(node)
                     offset += 1
@@ -177,6 +180,30 @@ class OutputStage:
                 offset += 1
         return extra
 
+    def _drawable_drive(self, column: int):
+        """The drive remapped from -1..1 to 0..0.5, ready to be drawn.
+
+        Draw the drive, not the raw chain end: that ran to -56 in tests and
+        blacked out the frame. And remap rather than clip: a drive sitting
+        below zero (seed 22: -0.97..-0.34 on every channel) was invisible.
+        A 0.5 ceiling keeps the 'screen' blend from washing the picture out.
+        """
+        drive = self.owner.op(config.DRIVE_CHOP)
+        if drive is None:
+            return None
+        node = self._make('mathCHOP', f'{config.CONVERTER_PREFIX}_CHOP_range',
+                          column, 1, role='output')
+        if node is None:
+            return None
+        try:
+            node.inputConnectors[0].connect(drive)
+            node.par.fromrange1, node.par.fromrange2 = -1.0, 1.0
+            node.par.torange1, node.par.torange2 = 0.0, 0.5
+        except Exception as exc:
+            self.log.error('could not remap the drive for drawing', exc)
+            return None
+        return node
+
     def _convert_chain(self, family: str, stage, chain, column: int):
         """Multi-hop conversion, for families with no direct route to a TOP."""
         current = stage
@@ -187,15 +214,33 @@ class OutputStage:
                 return None
             try:
                 setattr(node.par, par_name, node.relativePath(current))
-                if node.par['outputresolution'] is not None:
-                    node.par.outputresolution = 'custom'
-                    node.par.resolutionw, node.par.resolutionh = config.OUTPUT_RESOLUTION
+                self._size_converter(node)
             except Exception as exc:
                 self.log.error(f'could not convert {family} step {step}', exc)
                 return None
             current = node
+        self.converted.add(current.id)
         self.log.info(f'{family} chain reached a TOP in {len(chain)} hop(s).')
         return current
+
+    @staticmethod
+    def _size_converter(node) -> None:
+        """Give a converter a size that shows its data.
+
+        A choptoTOP's natural image is channels x samples -- 1x10 for a typical
+        drive. Pinned to the output resolution, those ten pixels sat in one
+        corner and the rest was black padding (measured: mean 0.0 on every
+        sample). Left native, the composite stretches it across the frame.
+        An 8-bit FIXED format bounds values to 0..1. The `clamp` toggle does
+        not: measured on 2025.33230 it left -54 in the float output, and a
+        negative value under 'screen' blacks out the frame.
+
+        A poptoTOP is left alone: its output resolution is DISABLED (its image
+        is a data texture sized by the point count, 3x3 in tests), so pinning
+        it did nothing. The composite stretches it like the CHOP image.
+        """
+        if node.OPType == 'choptoTOP':
+            node.par.format = 'rgba8fixed'
 
     def _build_drive(self, stage_chop, column: int):
         """Fold the CHOP chain into a usable [-1, 1] band.
@@ -218,8 +263,23 @@ class OutputStage:
         back and forth between the limits, so the output stays bounded AND
         keeps every bit of the input's variation.
         """
-        if stage_chop is None:
+        feeds = [f for f in (stage_chop, self._external_drive(column), self._knob_drive(column))
+                 if f is not None]
+        if not feeds:
             return None
+        feed = feeds[0]
+        if len(feeds) > 1:
+            # 'unique' renames a clash (two chan1) instead of dropping one.
+            feed = self._make('mergeCHOP', config.DRIVE_MERGE, column, 1, role='drive')
+            if feed is None:
+                return None
+            try:
+                feed.par.duplicate = 'unique'
+                for index, source in enumerate(feeds):
+                    feed.inputConnectors[index].connect(source)
+            except Exception as exc:
+                self.log.error('could not merge your Drivechop / Knobs into the drive', exc)
+                return None
         drive = self._make('limitCHOP', config.DRIVE_CHOP, column, 0, role='drive')
         if drive is None:
             return None
@@ -227,11 +287,50 @@ class OutputStage:
             drive.par.type = 'zigzag'
             drive.par.min = -1.0
             drive.par.max = 1.0
-            drive.inputConnectors[0].connect(stage_chop)
+            drive.inputConnectors[0].connect(feed)
         except Exception as exc:
             self.log.error('could not build the CHOP drive', exc)
             return None
         return drive
+
+    def _knob_drive(self, column: int):
+        """Knob1..N on the Embryo COMP as drive channels knob1..N, or None.
+
+        A knob's 0..1 is read as -1..1, the drive's own band, so a knob sweeps
+        each parameter it drives across its whole modulation range.
+        """
+        count = self.builder.knob_count
+        if count <= 0:
+            return None
+        node = self._make('constantCHOP', config.DRIVE_KNOBS, column, 3, role='drive')
+        if node is None:
+            return None
+        try:
+            node.seq.const.numBlocks = count
+            for i in range(count):
+                node.par[f'const{i}name'].val = f'knob{i + 1}'
+                node.par[f'const{i}value'].expr = f"parent().par.Knob{i + 1} * 2 - 1"
+        except Exception as exc:
+            self.log.error('could not read the Knobs into the drive', exc)
+            return None
+        self.log.info(f'Drive includes {count} knob(s).')
+        return node
+
+    def _external_drive(self, column: int):
+        """Pull the user's Drivechop into this COMP, or None if none is set."""
+        source = self.builder.drive_source
+        if source is None:
+            return None
+        node = self._make('selectCHOP', config.DRIVE_IN, column, 2, role='drive')
+        if node is None:
+            return None
+        try:
+            node.par.chops = node.relativePath(source)
+        except Exception as exc:
+            self.log.error(f'could not read Drivechop {source}', exc)
+            return None
+        self.log.info(f'Drive includes your CHOP {source.path} ({source.numChans} channel(s)).')
+        return node
 
     def _build_render(self, geometry: list, column: int):
         """Render every geometry family into one image.
@@ -297,7 +396,7 @@ class OutputStage:
             return None
         self.log.info(f'Geometry rendered from: {", ".join(pulled)}.')
 
-        self._assign_material(geo, self._texture_source())
+        self._assign_material(geo, self._texture_source(), column)
         self._frame(geo, cam, [stage for _, stage in geometry])
 
         try:
@@ -324,7 +423,7 @@ class OutputStage:
             render.par.lights = render.relativePath(light)
             render.par.bgcolora = 0.0
             render.par.outputresolution = 'custom'
-            render.par.resolutionw, render.par.resolutionh = config.OUTPUT_RESOLUTION
+            render.par.resolutionw, render.par.resolutionh = self.builder.output_resolution
         except Exception as exc:
             self.log.error('could not configure the renderTOP', exc)
         return render
@@ -355,10 +454,73 @@ class OutputStage:
         stage = self.builder.stages.get('TOP') if self.builder.stages else None
         candidates = [stage] if stage is not None else []
         candidates += [c.op for c in self.builder.cells
-                       if c.alive and c.family == 'TOP' and c.role == 'body']
+                       if c.alive and c.active and c.family == 'TOP' and c.role == 'body']
         return candidates or None
 
-    def _assign_material(self, geo, textures) -> None:
+    def _feedback(self, image, column: int):
+        """Bridge: run the TOP chain through a damped feedback loop.
+
+        image -> embryoTrail (lighten-MAXIMUM of the new frame and the faded,
+        drifted previous one); a feedbackTOP reads embryoTrail back a frame
+        later. Maximum can never exceed its brightest input and the fade is
+        below 1, so the loop cannot run away to white or blow up -- old frames
+        only ever decay. Off until mutated (bridge gene 2), then on with
+        probability Bridgechance; decay, zoom and turn come from the gene.
+        """
+        gene = self.dna.bridge_gene(BRIDGE_FEEDBACK) if self.dna is not None else 0
+        if not gene or derive_unit(gene, 'on') >= self.builder.bridge_chance:
+            return None
+        fb = self._make('feedbackTOP', config.FEEDBACK_TOP, column, 8, role='output')
+        fade = self._make('levelTOP', config.FEEDBACK_FADE, column, 9, role='output')
+        drift = self._make('transformTOP', config.FEEDBACK_DRIFT, column, 10, role='output')
+        trail = self._make('compositeTOP', config.FEEDBACK_TRAIL, column, 11, role='output')
+        if None in (fb, fade, drift, trail):
+            return None
+        try:
+            fb.inputConnectors[0].connect(image)          # the frame it resets to
+            fade.inputConnectors[0].connect(fb)
+            drift.inputConnectors[0].connect(fade)
+            trail.inputConnectors[0].connect(image)       # new frame...
+            trail.inputConnectors[1].connect(drift)       # ...lightens the old one
+            trail.par.operand = 'maximum'
+            fade.par.opacity = 0.80 + 0.17 * derive_unit(gene, 'decay')     # 0.80-0.97
+            drift.par.extend = 'zero'                     # edges fade out, never smear
+            zoom = 1.0 + 0.06 * (derive_unit(gene, 'zoom') - 0.5)           # 0.97-1.03
+            drift.par.sx = drift.par.sy = zoom
+            drift.par.rotate = 6.0 * (derive_unit(gene, 'turn') - 0.5)      # +-3 degrees
+            fb.par.top = fb.relativePath(trail)
+            # Float, not 8-bit: at 8 bits a fading value 4/255 * 0.895 rounds
+            # back to 4/255, and a ghost of the old image never went away
+            # (measured: stuck at 0.0157 with black input).
+            for node in (fb, fade, drift, trail):
+                node.par.format = 'rgba16float'
+        except Exception as exc:
+            self.log.error('could not build the feedback bridge', exc)
+            return None
+        self.log.info('Bridge: feedback loop on the TOP chain (trails).')
+        return trail
+
+    def _bridge_material(self, column: int):
+        """Insert a MAT for the generated image to live on, if the genome says so.
+
+        Off unless the genome's material bridge gene has been mutated (0 = never
+        mutated), and then on with probability Bridgechance -- so every seed and
+        every older genome keeps the exact look it had. Returns the new cell.
+        """
+        gene = self.dna.bridge_gene(BRIDGE_MATERIAL) if self.dna is not None else 0
+        if not gene or derive_unit(gene, 'on') >= self.builder.bridge_chance:
+            return None
+        types = [t for t in config.BRIDGE_MATERIALS if getattr(td, t, None) is not None]
+        if not types:
+            return None
+        op_type = types[derive(gene, 'type') % len(types)]
+        node = self._make(op_type, config.BRIDGE_MAT, column, 6, role='render')
+        if node is None:
+            return None
+        self.log.info(f'Bridge: inserted {op_type} so a generated TOP textures the geometry.')
+        return next(c for c in self.builder.cells if c.op is node)
+
+    def _assign_material(self, geo, textures, column: int = 0) -> None:
         """Give the geometry a material, and give the material a texture.
 
         A MAT is not part of the data flow at all -- no output connector, no
@@ -374,8 +536,14 @@ class OutputStage:
             return
         mats = [c for c in self.builder.cells
                 if c.alive and c.family == 'MAT' and c.role == 'body']
+        bridge_slot = None
         if not mats:
-            return
+            # The pool comes first; only a pool without MATs may get a bridge.
+            bridge = self._bridge_material(column)
+            if bridge is None:
+                return
+            mats = [bridge]
+            bridge_slot = config.BRIDGE_MATERIALS[bridge.op.OPType]
 
         texturable = [c for c in mats if self._texture_slots(c.op)]
         pool = texturable or mats
@@ -402,7 +570,7 @@ class OutputStage:
         if not slots:
             return
         slot_gene = self.dna.route_gene(4) if self.dna is not None else 0
-        slot = slots[derive(slot_gene, 'matslot', chosen.op.OPType) % len(slots)]
+        slot = bridge_slot or slots[derive(slot_gene, 'matslot', chosen.op.OPType) % len(slots)]
         source = textures[derive(slot_gene, 'mattex') % len(textures)]
         try:
             setattr(chosen.op.par, slot, chosen.op.relativePath(source))
@@ -467,7 +635,14 @@ class OutputStage:
             # box that fits head-on pokes out of frame once it turns 45 degrees.
             # The sphere radius is rotation-invariant, so the framing holds for
             # every angle the CHOP drive reaches.
-            distance = self._radius / math.sin(math.radians(fov) * 0.5)
+            #
+            # Fit the NARROWER view. The camera's fov is horizontal (TD's
+            # default 'horzfov'), so a wide frame is limited vertically: forced
+            # to ~5:1, 8 of 10 seeds clipped top and bottom before this.
+            width, height = self.builder.output_resolution
+            half_h = math.radians(fov) * 0.5
+            half_v = math.atan(math.tan(half_h) * height / width)
+            distance = self._radius / math.sin(min(half_h, half_v))
             distance *= config.RENDER_FRAME_MARGIN
             cam.par.tx, cam.par.ty = centre[0], centre[1]
             cam.par.tz = centre[2] + distance
@@ -499,12 +674,15 @@ class OutputStage:
             if mix is None:
                 return current
             try:
-                mix.par.operand = 'over'
+                # A converted CHOP/DAT/POP image is data with alpha 1 (or raw
+                # data in alpha): laid 'over', it hid the picture outright.
+                # 'screen' adds its bright values and leaves black untouched.
+                mix.par.operand = 'screen' if nxt.id in self.converted else 'over'
                 # Pin the size where the branches MERGE. A composite left on
                 # 'useinput' adopts the SMALLER input, so a 1280x720 render over
                 # a 256x256 generated chain silently comes out at 256x256.
                 mix.par.outputresolution = 'custom'
-                mix.par.resolutionw, mix.par.resolutionh = config.OUTPUT_RESOLUTION
+                mix.par.resolutionw, mix.par.resolutionh = self.builder.output_resolution
                 # Input 0 is the foreground: later sources sit ON earlier ones.
                 mix.inputConnectors[0].connect(nxt)
                 mix.inputConnectors[1].connect(current)
@@ -534,7 +712,7 @@ class OutputStage:
         try:
             fit.inputConnectors[0].connect(visual)
             fit.par.outputresolution = 'custom'
-            fit.par.resolutionw, fit.par.resolutionh = config.OUTPUT_RESOLUTION
+            fit.par.resolutionw, fit.par.resolutionh = self.builder.output_resolution
         except Exception as exc:
             self.log.error('could not fit the output resolution', exc)
             return visual
@@ -551,7 +729,7 @@ class OutputStage:
         The geometry is spun rather than the camera because ``par.lookat``
         would override camera rotation anyway -- see :meth:`_frame`.
         """
-        if drive is None:
+        if drive is None or not self.builder.animate:
             return
         geometry = self.owner.op(config.RENDER_GEO)
         if geometry is None:
@@ -580,11 +758,18 @@ class OutputStage:
             if cell.role == 'body':
                 gene = cell.topology_gene
                 break
+        # A styled genome spins with a shape and depth like any other animated
+        # parameter, and on its gesture's channels so it turns WITH them.
+        style = self.dna.bridge_gene(MODULATION_STYLE) if self.dna is not None else 0
+        pool = gesture_channels(channels, style) if style else channels
         for index, par_name in enumerate(('rx', 'ry')):
-            channel = channels[derive(gene, 'spin', par_name, index) % len(channels)]
+            channel = pool[derive(gene, 'spin', par_name, index) % len(pool)]
             try:
                 geometry.par[par_name].expr = (
-                    f"op('{config.DRIVE_CHOP}')['{channel}'] * 180")
+                    styled_expression(config.DRIVE_CHOP, channel,
+                                      derive(style, 'spin', par_name), -180.0, 180.0, 0.0)
+                    if style else
+                    f"(op('{config.DRIVE_CHOP}')['{channel}'] or 0) * 180")
             except Exception as exc:
                 self.log.error(f'could not spin the geometry on {par_name}', exc)
 
